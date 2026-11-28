@@ -3,24 +3,25 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from sqlalchemy import func, select, and_, text
-import os
+from sqlalchemy import func, select, and_
+from uuid import UUID
+
 from . import db, models, auth
 from .db import get_db
 from .schemas import UserCreate, Token, MessageCreate, FriendshipCreate
 from .search_sql import SEARCH, FACETS
-from uuid import UUID
 
 app = FastAPI()
 
 templates = Jinja2Templates(directory="templates")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
+
 def _page_params(page: int, page_size: int):
     return max(page, 1), min(max(page_size, 1), 100)
 
 
-def _feed_query(db: Session, author_id: UUID | None = None, friends_of: UUID | None = None):
+def _feed_query(db_sess: Session, author_id: UUID | None = None, friends_of: UUID | None = None):
     """messages JOIN users (+ likes count) (+ friendships when friends_of is set)."""
     like_count = (
         select(func.count(models.Like.id))
@@ -29,7 +30,7 @@ def _feed_query(db: Session, author_id: UUID | None = None, friends_of: UUID | N
         .scalar_subquery()
     )
     q = (
-        db.query(
+        db_sess.query(
             models.Message.id,
             models.Message.user_id,
             models.User.email.label("user_email"),
@@ -44,8 +45,10 @@ def _feed_query(db: Session, author_id: UUID | None = None, friends_of: UUID | N
     if friends_of is not None:
         q = q.join(
             models.Friendship,
-            and_(models.Friendship.friend_id == models.Message.user_id,
-                 models.Friendship.user_id == friends_of),
+            and_(
+                models.Friendship.friend_id == models.Message.user_id,
+                models.Friendship.user_id == friends_of,
+            ),
         )
     return q
 
@@ -64,15 +67,26 @@ def _paginate(q, page: int, page_size: int):
     return {"items": items, "page": page, "page_size": page_size, "total": total, "pages": pages}
 
 
-def _paginate_all_shards(author_id: UUID | None = None, friends_of: UUID | None = None, page: int = 1, page_size: int = 20):
+def _paginate_all_shards(
+    author_id: UUID | None = None,
+    friend_ids: set[UUID] | None = None,
+    page: int = 1,
+    page_size: int = 20,
+):
     page, page_size = _page_params(page, page_size)
+    if friend_ids is not None and len(friend_ids) == 0:
+        return {"items": [], "page": page, "page_size": page_size, "total": 0, "pages": 1}
+
     sessions = db.get_all_shard_sessions()
     total = 0
     seen_ids = set()
     all_rows = []
     try:
         for s in sessions:
-            q = _feed_query(s, author_id=author_id, friends_of=friends_of)
+            q = _feed_query(s, author_id=author_id)
+            if friend_ids is not None:
+                q = q.filter(models.Message.user_id.in_(friend_ids))
+
             total += q.with_entities(func.count(models.Message.id)).order_by(None).scalar() or 0
             rows = (
                 q.order_by(models.Message.created_at.desc(), models.Message.id.desc())
@@ -101,20 +115,76 @@ def _paginate_all_shards(author_id: UUID | None = None, friends_of: UUID | None 
 
 
 def _find_user_across_shards(target_user_id: UUID):
-    """Look up a user on their assigned shard (or scan all shards)."""
+    """Look up a user on their assigned shard."""
     shard_sess = db.get_shard_session(target_user_id)
     try:
         u = shard_sess.query(models.User).filter(models.User.id == target_user_id).first()
         if u:
-            return {"id": u.id, "email": u.email, "hashed_password": u.hashed_password, "created_at": u.created_at}
+            return {
+                "id": u.id,
+                "email": u.email,
+                "hashed_password": u.hashed_password,
+                "created_at": u.created_at,
+            }
     finally:
         shard_sess.close()
     return None
 
 
+def _ensure_user_on_shard(shard_sess: Session, target_user_id: UUID):
+    """Ensures a shadow User row exists on shard_sess so cross-shard FK constraints succeed."""
+    local_user = shard_sess.query(models.User).filter(models.User.id == target_user_id).first()
+    if not local_user:
+        user_data = _find_user_across_shards(target_user_id)
+        if user_data:
+            shard_sess.add(
+                models.User(
+                    id=user_data["id"],
+                    email=user_data["email"],
+                    hashed_password=user_data["hashed_password"],
+                )
+            )
+            shard_sess.flush()
+
+
+def _add_friendship_on_user_shard(user_id: UUID, friend_id: UUID):
+    """Validates friend across shards and inserts Friendship on user_id's shard safely."""
+    if friend_id == user_id:
+        raise ValueError("Cannot add yourself as a friend")
+
+    friend_data = _find_user_across_shards(friend_id)
+    if not friend_data:
+        raise LookupError("User not found")
+
+    user_shard = db.get_shard_session(user_id)
+    try:
+        _ensure_user_on_shard(user_shard, friend_id)
+
+        existing = (
+            user_shard.query(models.Friendship)
+            .filter(
+                models.Friendship.user_id == user_id,
+                models.Friendship.friend_id == friend_id,
+            )
+            .first()
+        )
+        if existing:
+            raise ValueError("Already friends")
+
+        friendship = models.Friendship(user_id=user_id, friend_id=friend_id)
+        user_shard.add(friendship)
+        user_shard.commit()
+        user_shard.refresh(friendship)
+        return friendship
+    except Exception:
+        user_shard.rollback()
+        raise
+    finally:
+        user_shard.close()
+
+
 @app.on_event("startup")
 def on_startup():
-    # create tables
     models.Base.metadata.create_all(bind=db.engine)
 
 
@@ -134,7 +204,7 @@ def register_form(request: Request):
 
 
 @app.post("/register")
-async def register_form_post(request: Request, db=Depends(get_db)):
+async def register_form_post(request: Request, db_sess=Depends(get_db)):
     form = await request.form()
     email = form.get("email")
     password = form.get("password")
@@ -142,10 +212,10 @@ async def register_form_post(request: Request, db=Depends(get_db)):
         return templates.TemplateResponse("register.html", {"request": request, "error": "Email and password required"})
     user_in = UserCreate(email=email, password=password)
     try:
-        user = auth.create_user(db, user_in)
+        auth.create_user(db_sess, user_in)
     except ValueError as e:
         return templates.TemplateResponse("register.html", {"request": request, "error": str(e)})
-    token = auth.authenticate_user(db, email, password)
+    token = auth.authenticate_user(db_sess, email, password)
     response = RedirectResponse(url="/feed", status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(key="access_token", value=f"Bearer {token}", httponly=True, samesite="lax")
     return response
@@ -157,13 +227,13 @@ def login_form(request: Request):
 
 
 @app.post("/login")
-async def login_form_post(request: Request, db=Depends(get_db)):
+async def login_form_post(request: Request, db_sess=Depends(get_db)):
     form = await request.form()
     email = form.get("email")
     password = form.get("password")
     if not email or not password:
         return templates.TemplateResponse("login.html", {"request": request, "error": "Email and password required"})
-    token = auth.authenticate_user_for_html(db, email, password)
+    token = auth.authenticate_user_for_html(db_sess, email, password)
     if not token:
         return templates.TemplateResponse("login.html", {"request": request, "error": "Invalid credentials"})
     response = RedirectResponse(url="/feed", status_code=status.HTTP_303_SEE_OTHER)
@@ -171,32 +241,28 @@ async def login_form_post(request: Request, db=Depends(get_db)):
     return response
 
 
-# JSON API endpoints for register/login
 @app.post("/api/register", response_model=dict)
-def api_register(user: UserCreate, db=Depends(get_db)):
+def api_register(user: UserCreate, db_sess=Depends(get_db)):
     try:
-        auth.create_user(db, user)
+        auth.create_user(db_sess, user)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return JSONResponse(status_code=201, content={"msg": "user created"})
 
 
 @app.post("/api/login", response_model=Token)
-def api_login(user: UserCreate, db=Depends(get_db)):
-    token = auth.authenticate_user(db, user.email, user.password)
+def api_login(user: UserCreate, db_sess=Depends(get_db)):
+    token = auth.authenticate_user(db_sess, user.email, user.password)
     if not token:
         raise HTTPException(status_code=400, detail="Invalid credentials")
     return {"access_token": token, "token_type": "bearer"}
 
 
-# Helper to extract token from Authorization header or cookie
 def get_token_from_request(request: Request = None, authorization: str = Header(None)) -> str:
-    # Try Authorization header first
     if authorization:
         parts = authorization.split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             return parts[1]
-    # Fall back to cookie
     if request is not None:
         raw = request.cookies.get("access_token")
         if raw:
@@ -213,7 +279,7 @@ def get_token_from_header(authorization: str = Header(None)) -> str:
     return parts[1]
 
 
-# ============ MESSAGES API ============
+# ============ HTML FEED & FORMS ============
 
 @app.get("/feed", response_class=HTMLResponse)
 def feed_page(request: Request, page: int = 1):
@@ -230,7 +296,6 @@ def feed_page(request: Request, page: int = 1):
     pg = _paginate_all_shards(page=page, page_size=20)
     result = pg["items"]
 
-    # Read friendships from current_user_id's shard
     user_shard = db.get_shard_session(current_user_id)
     try:
         friendships = (
@@ -242,14 +307,12 @@ def feed_page(request: Request, page: int = 1):
     finally:
         user_shard.close()
 
-    # Resolve friend details across shards
     friends = []
     for fid in friend_ids:
         f_data = _find_user_across_shards(fid)
         if f_data:
             friends.append({"id": f_data["id"], "email": f_data["email"]})
 
-    # Resolve discoverable users from posts on the current page
     page_author_ids = {p["user_id"] for p in result} - {current_user_id}
     discoverable_users = []
     for uid in page_author_ids:
@@ -281,7 +344,7 @@ def feed_page(request: Request, page: int = 1):
 
 @app.post("/posts")
 async def create_post_form(request: Request):
-    """Create a post on the author's assigned shard."""
+    """Create a post from the web form on the author's shard."""
     raw = request.cookies.get("access_token")
     if not raw:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
@@ -306,7 +369,7 @@ async def create_post_form(request: Request):
 
 @app.post("/posts/{msg_id}/like")
 def like_post_form(msg_id: UUID, request: Request):
-    """Like a post from the HTML feed (finds the post across shards)."""
+    """Like a post from the HTML feed across shards."""
     raw = request.cookies.get("access_token")
     if not raw:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
@@ -334,6 +397,7 @@ def like_post_form(msg_id: UUID, request: Request):
                         url="/feed?error=You+already+liked+this+post",
                         status_code=status.HTTP_303_SEE_OTHER,
                     )
+                _ensure_user_on_shard(s, user_id)
                 s.add(models.Like(message_id=msg_id, user_id=user_id))
                 s.commit()
                 return RedirectResponse(
@@ -344,15 +408,12 @@ def like_post_form(msg_id: UUID, request: Request):
         for s in sessions:
             s.close()
 
-    return RedirectResponse(
-        url="/feed?error=Message+not+found",
-        status_code=status.HTTP_303_SEE_OTHER,
-    )
+    return RedirectResponse(url="/feed?error=Message+not+found", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @app.get("/posts/{msg_id}/edit", response_class=HTMLResponse)
 def edit_post_form_page(msg_id: UUID, request: Request):
-    """Show the edit form for a post owner (looks on owner's shard)."""
+    """Show the edit form for a post owner."""
     raw = request.cookies.get("access_token")
     if not raw:
         return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
@@ -384,7 +445,7 @@ def edit_post_form_page(msg_id: UUID, request: Request):
 
 @app.post("/posts/{msg_id}/edit")
 async def edit_post_form(msg_id: UUID, request: Request):
-    """Update a post on the owner's shard."""
+    """Update a post from the web form."""
     raw = request.cookies.get("access_token")
     if not raw:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
@@ -452,15 +513,14 @@ async def add_friend_form(request: Request):
     return RedirectResponse(url="/feed?success=Friend+added", status_code=status.HTTP_303_SEE_OTHER)
 
 
-
 @app.get("/logout")
 def logout():
-    """Clear the auth cookie and redirect to login."""
     response = RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
     response.delete_cookie(key="access_token", httponly=True, samesite="lax")
     return response
 
 
+# ============ JSON MESSAGES API ============
 
 @app.post("/api/messages")
 def create_message(
@@ -470,24 +530,28 @@ def create_message(
     """Create a new message/post on the author's shard."""
     token = get_token_from_header(authorization)
     user_id = auth.get_current_user_id(token)
-    
+
     shard_sess = db.get_shard_session(user_id)
     try:
         db_msg = models.Message(user_id=user_id, body=msg.body)
         shard_sess.add(db_msg)
         shard_sess.commit()
         shard_sess.refresh(db_msg)
-        return {"id": db_msg.id, "user_id": db_msg.user_id, "body": db_msg.body, "created_at": db_msg.created_at}
+        return {
+            "id": db_msg.id,
+            "user_id": db_msg.user_id,
+            "body": db_msg.body,
+            "created_at": db_msg.created_at,
+        }
     finally:
         shard_sess.close()
 
 
-# 3 tables (messages + users + likes), LIST
 @app.get("/api/messages")
 def list_messages(page: int = Query(1), page_size: int = Query(20)):
     return _paginate_all_shards(page=page, page_size=page_size)
 
-# 2 tables (messages + users), SINGLE
+
 @app.get("/api/messages/{msg_id}")
 def get_message(msg_id: UUID):
     sessions = db.get_all_shard_sessions()
@@ -512,6 +576,7 @@ def get_message(msg_id: UUID):
             s.close()
     raise HTTPException(status_code=404, detail="Message not found")
 
+
 @app.patch("/api/messages/{msg_id}")
 def edit_message(
     msg_id: UUID,
@@ -521,7 +586,7 @@ def edit_message(
     """Edit a message (only owner can edit)."""
     token = get_token_from_header(authorization)
     user_id = auth.get_current_user_id(token)
-    
+
     shard_sess = db.get_shard_session(user_id)
     try:
         db_msg = shard_sess.query(models.Message).filter(models.Message.id == msg_id).first()
@@ -529,7 +594,7 @@ def edit_message(
             raise HTTPException(status_code=404, detail="Message not found")
         if db_msg.user_id != user_id:
             raise HTTPException(status_code=403, detail="Not authorized")
-        
+
         db_msg.body = msg.body
         shard_sess.commit()
         shard_sess.refresh(db_msg)
@@ -546,106 +611,126 @@ def like_message(
     """Like a message (stored on the post author's shard)."""
     token = get_token_from_header(authorization)
     user_id = auth.get_current_user_id(token)
-    
-    for s in db.get_all_shard_sessions():
-        try:
+
+    sessions = db.get_all_shard_sessions()
+    try:
+        for s in sessions:
             db_msg = s.query(models.Message).filter(models.Message.id == msg_id).first()
             if db_msg:
-                existing = s.query(models.Like).filter(
-                    models.Like.message_id == msg_id,
-                    models.Like.user_id == user_id,
-                ).first()
+                existing = (
+                    s.query(models.Like)
+                    .filter(
+                        models.Like.message_id == msg_id,
+                        models.Like.user_id == user_id,
+                    )
+                    .first()
+                )
                 if existing:
                     raise HTTPException(status_code=400, detail="Already liked")
-                
+
+                _ensure_user_on_shard(s, user_id)
                 s.add(models.Like(message_id=msg_id, user_id=user_id))
                 s.commit()
                 return {"msg": "liked"}
-        finally:
+    finally:
+        for s in sessions:
             s.close()
-            
+
     raise HTTPException(status_code=404, detail="Message not found")
 
 
-
-# ============ FRIENDS API ============
+# ============ JSON FRIENDS & USERS API ============
 
 @app.post("/api/friends")
 def add_friend(
     friend_req: FriendshipCreate,
-    db: Session = Depends(get_db),
     authorization: str = Header(None),
 ):
-    """Add a friend."""
+    """Add a friend across shards."""
     token = get_token_from_header(authorization)
     user_id = auth.get_current_user_id(token)
-    
-    friend_id = friend_req.user_id
-    if friend_id == user_id:
-        raise HTTPException(status_code=400, detail="Cannot add yourself as a friend")
-    
-    # Check if friend exists
-    friend = db.query(models.User).filter(models.User.id == friend_id).first()
-    if not friend:
-        raise HTTPException(status_code=404, detail="Friend not found")
-    
-    # Check if already friends
-    existing = db.query(models.Friendship).filter(
-        models.Friendship.user_id == user_id,
-        models.Friendship.friend_id == friend_id,
-    ).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Already friends")
-    
-    friendship = models.Friendship(user_id=user_id, friend_id=friend_id)
-    db.add(friendship)
-    db.commit()
-    db.refresh(friendship)
-    return {"id": friendship.id, "user_id": friendship.user_id, "friend_id": friendship.friend_id}
+    try:
+        friendship = _add_friendship_on_user_shard(user_id, friend_req.user_id)
+        return {
+            "id": friendship.id,
+            "user_id": friendship.user_id,
+            "friend_id": friendship.friend_id,
+        }
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/friends")
-def list_friends(
-    db: Session = Depends(get_db),
-    authorization: str = Header(None),
-):
+def list_friends(authorization: str = Header(None)):
     """List friends of the current user."""
     token = get_token_from_header(authorization)
     user_id = auth.get_current_user_id(token)
-    
-    friendships = db.query(models.Friendship).filter(models.Friendship.user_id == user_id).all()
+
+    user_shard = db.get_shard_session(user_id)
+    try:
+        friendships = (
+            user_shard.query(models.Friendship)
+            .filter(models.Friendship.user_id == user_id)
+            .all()
+        )
+        friend_ids = [f.friend_id for f in friendships]
+    finally:
+        user_shard.close()
+
     result = []
-    for f in friendships:
-        friend = db.query(models.User).filter(models.User.id == f.friend_id).first()
-        if friend:
-            result.append({"id": friend.id, "email": friend.email})
+    for fid in friend_ids:
+        friend_data = _find_user_across_shards(fid)
+        if friend_data:
+            result.append({"id": friend_data["id"], "email": friend_data["email"]})
     return result
 
 
-# 1 table, LIST
 @app.get("/api/users")
-def list_users(page: int = Query(1), page_size: int = Query(20), db: Session = Depends(get_db)):
+def list_users(page: int = Query(1), page_size: int = Query(20)):
     page, page_size = _page_params(page, page_size)
-    total = db.query(func.count(models.User.id)).scalar()
-    rows = (db.query(models.User.id, models.User.email)
-            .order_by(models.User.id).offset((page - 1) * page_size).limit(page_size).all())
-    return {"items": [dict(r._mapping) for r in rows], "page": page,
-            "page_size": page_size, "total": total}
+    sessions = db.get_all_shard_sessions()
+    seen_ids = set()
+    all_users = []
+    try:
+        for s in sessions:
+            rows = s.query(models.User.id, models.User.email).all()
+            for r in rows:
+                if r.id not in seen_ids:
+                    seen_ids.add(r.id)
+                    all_users.append({"id": r.id, "email": r.email})
+    finally:
+        for s in sessions:
+            s.close()
 
-# 1 table, SINGLE
+    all_users.sort(key=lambda u: str(u["id"]))
+    total = len(all_users)
+    start = (page - 1) * page_size
+    return {
+        "items": all_users[start : start + page_size],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+    }
+
+
 @app.get("/api/users/{user_id}")
 def get_user(user_id: UUID):
     shard_sess = db.get_shard_session(user_id)
     try:
-        u = shard_sess.query(models.User.id, models.User.email, models.User.created_at)\
-              .filter(models.User.id == user_id).first()
+        u = (
+            shard_sess.query(models.User.id, models.User.email, models.User.created_at)
+            .filter(models.User.id == user_id)
+            .first()
+        )
         if not u:
             raise HTTPException(status_code=404, detail="User not found")
         return dict(u._mapping)
     finally:
         shard_sess.close()
 
-# 3 tables (messages + users + likes), LIST filtered by author
+
 @app.get("/api/users/{user_id}/messages")
 def list_user_messages(user_id: UUID, page: int = Query(1), page_size: int = Query(20)):
     shard_sess = db.get_shard_session(user_id)
@@ -654,26 +739,52 @@ def list_user_messages(user_id: UUID, page: int = Query(1), page_size: int = Que
     finally:
         shard_sess.close()
 
-# 4 tables (messages + users + friendships + likes), LIST
-@app.get("/api/feed/friends")
-def friends_feed(page: int = Query(1), page_size: int = Query(20),
-                 db: Session = Depends(get_db), authorization: str = Header(None)):
-    user_id = auth.get_current_user_id(get_token_from_header(authorization))
-    return _paginate(_feed_query(db, friends_of=user_id), page, page_size)
 
-# 4 tables (users + messages + likes + friendships), SINGLE aggregate
+@app.get("/api/feed/friends")
+def friends_feed(
+    page: int = Query(1),
+    page_size: int = Query(20),
+    authorization: str = Header(None),
+):
+    user_id = auth.get_current_user_id(get_token_from_header(authorization))
+    user_shard = db.get_shard_session(user_id)
+    try:
+        friendships = (
+            user_shard.query(models.Friendship)
+            .filter(models.Friendship.user_id == user_id)
+            .all()
+        )
+        friend_ids = {f.friend_id for f in friendships}
+    finally:
+        user_shard.close()
+
+    return _paginate_all_shards(friend_ids=friend_ids, page=page, page_size=page_size)
+
+
 @app.get("/api/users/{user_id}/summary")
-def user_summary(user_id: int, db: Session = Depends(get_db)):
-    u = db.query(models.User).filter(models.User.id == user_id).first()
-    if not u:
-        raise HTTPException(status_code=404, detail="User not found")
-    msgs = db.query(func.count(models.Message.id)).filter(models.Message.user_id == user_id).scalar()
-    likes_received = (db.query(func.count(models.Like.id))
-                      .join(models.Message, models.Message.id == models.Like.message_id)
-                      .filter(models.Message.user_id == user_id).scalar())
-    friends = db.query(func.count(models.Friendship.id)).filter(models.Friendship.user_id == user_id).scalar()
-    return {"id": u.id, "email": u.email, "message_count": msgs,
-            "likes_received": likes_received, "friend_count": friends}
+def user_summary(user_id: UUID):
+    shard_sess = db.get_shard_session(user_id)
+    try:
+        u = shard_sess.query(models.User).filter(models.User.id == user_id).first()
+        if not u:
+            raise HTTPException(status_code=404, detail="User not found")
+        msgs = shard_sess.query(func.count(models.Message.id)).filter(models.Message.user_id == user_id).scalar()
+        likes_received = (
+            shard_sess.query(func.count(models.Like.id))
+            .join(models.Message, models.Message.id == models.Like.message_id)
+            .filter(models.Message.user_id == user_id)
+            .scalar()
+        )
+        friends = shard_sess.query(func.count(models.Friendship.id)).filter(models.Friendship.user_id == user_id).scalar()
+        return {
+            "id": u.id,
+            "email": u.email,
+            "message_count": msgs,
+            "likes_received": likes_received,
+            "friend_count": friends,
+        }
+    finally:
+        shard_sess.close()
 
 
 # ========== Search API ===========
@@ -693,7 +804,6 @@ def search_messages(
 
     try:
         for s in sessions:
-            # Fetch up to page * page_size from each shard so cross-shard pagination is accurate
             params = {
                 "q": q,
                 "author_email": author_email,
@@ -738,49 +848,6 @@ def search_messages(
         "results": page_rows,
         "facets": merged_facets,
     }
-
-
-# Full-text search (Postgres only): messages + users + likes via search.message_search
-# @app.get("/api/search")
-# def search_messages(
-#     q: str = Query(..., min_length=1, max_length=200),
-#     author: str | None = None,
-#     min_likes: int | None = Query(None, ge=0),
-#     page: int = Query(1),
-#     page_size: int = Query(20),
-#     db: Session = Depends(get_db),
-# ):
-#     page, page_size = _page_params(page, page_size)
-#     rows = db.execute(
-#         text(
-#             "select * from public.search_messages("
-#             ":q, :author, :min_likes, :lim, :off)"
-#         ),
-#         {
-#             "q": q,
-#             "author": author,
-#             "min_likes": min_likes,
-#             "lim": page_size,
-#             "off": (page - 1) * page_size,
-#         },
-#     ).mappings().all()
-#     return {"results": [dict(r) for r in rows], "page": page, "page_size": page_size}
-
-# update later with formatting to our structure
-# @app.get("/api/search")
-# def search(q: str = Query(min_length=1, max_length=200),
-#     category: str | None = None,
-#     max_price: float | None = None,
-#     page: int = Query(1, ge=1),
-#     db: Session = Depends(get_db)):
-#     params = dict(q=q, cat=category,
-#     max_price=max_price,
-#     lim=20, off=(page - 1) * 20)
-#     rows = db.execute(SEARCH, params)
-#     facets = db.execute(FACETS, {"q": q})
-#     return {
-#     "results": rows.mappings().all(),
-#     "facets": facets.mappings().all()}
 
 
 # ============ HTML UI ============

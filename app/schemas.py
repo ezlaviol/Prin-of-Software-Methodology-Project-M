@@ -10,7 +10,7 @@ class UserCreate(BaseModel):
 
 class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     email: str
     created_at: datetime
@@ -27,7 +27,7 @@ class MessageCreate(BaseModel):
 
 class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     user_id: UUID
     body: str
@@ -41,7 +41,7 @@ class FriendshipCreate(BaseModel):
 
 class FriendshipResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     user_id: UUID
     friend_id: UUID
@@ -50,7 +50,7 @@ class FriendshipResponse(BaseModel):
 
 class LikeResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     message_id: UUID
     user_id: UUID
