@@ -200,7 +200,7 @@ def on_startup():
 
 @app.get("/", response_class=HTMLResponse)
 def read_root(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    return templates.TemplateResponse(request=request, name="index.html")
 
 
 @app.get("/health")
@@ -210,7 +210,10 @@ def health():
 
 @app.get("/register", response_class=HTMLResponse)
 def register_form(request: Request):
-    return templates.TemplateResponse("register.html", {"request": request})
+    return templates.TemplateResponse(request=request, name="register.html")
+    # and with error:
+    return templates.TemplateResponse(request=request, name="register.html", context={"error": "Email and password required"})
+    return templates.TemplateResponse(request=request, name="register.html", context={"error": str(e)})
 
 
 @app.post("/register")
@@ -219,12 +222,12 @@ async def register_form_post(request: Request, db_sess=Depends(get_db)):
     email = form.get("email")
     password = form.get("password")
     if not email or not password:
-        return templates.TemplateResponse("register.html", {"request": request, "error": "Email and password required"})
+        return templates.TemplateResponse(request=request, name="register.html", context={"error": "Email and password required"})
     user_in = UserCreate(email=email, password=password)
     try:
         auth.create_user(db_sess, user_in)
     except ValueError as e:
-        return templates.TemplateResponse("register.html", {"request": request, "error": str(e)})
+        return templates.TemplateResponse(request=request, name="register.html", context={"error": str(e)})
     token = auth.authenticate_user(db_sess, email, password)
     response = RedirectResponse(url="/feed", status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(key="access_token", value=f"Bearer {token}", httponly=True, samesite="lax")
@@ -233,7 +236,7 @@ async def register_form_post(request: Request, db_sess=Depends(get_db)):
 
 @app.get("/login", response_class=HTMLResponse)
 def login_form(request: Request):
-    return templates.TemplateResponse("login.html", {"request": request})
+    return templates.TemplateResponse(request=request, name="login.html")
 
 
 @app.post("/login")
@@ -242,10 +245,10 @@ async def login_form_post(request: Request, db_sess=Depends(get_db)):
     email = form.get("email")
     password = form.get("password")
     if not email or not password:
-        return templates.TemplateResponse("login.html", {"request": request, "error": "Email and password required"})
+        return templates.TemplateResponse(request=request, name="login.html", context={"error": "Email and password required"})
     token = auth.authenticate_user_for_html(db_sess, email, password)
     if not token:
-        return templates.TemplateResponse("login.html", {"request": request, "error": "Invalid credentials"})
+        return templates.TemplateResponse(request=request, name="login.html", context={"error": "Invalid credentials"})
     response = RedirectResponse(url="/feed", status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(key="access_token", value=f"Bearer {token}", httponly=True, samesite="lax")
     return response
@@ -338,9 +341,9 @@ def feed_page(request: Request, page: int = 1):
     discoverable_users.sort(key=lambda u: u["email"])
 
     return templates.TemplateResponse(
-        "feed.html",
-        {
-            "request": request,
+        request=request,
+        name="feed.html",
+        context={
             "posts": result,
             "pg": pg,
             "current_user_id": current_user_id,
@@ -442,9 +445,9 @@ def edit_post_form_page(msg_id: UUID, request: Request):
             return RedirectResponse(url="/feed?error=Not+authorized", status_code=status.HTTP_302_FOUND)
 
         return templates.TemplateResponse(
-            "edit_post.html",
-            {
-                "request": request,
+            request=request,
+            name="edit_post.html",
+            context={
                 "post": {"id": db_msg.id, "body": db_msg.body, "user_id": db_msg.user_id},
                 "error": request.query_params.get("error"),
             },
@@ -476,10 +479,11 @@ async def edit_post_form(msg_id: UUID, request: Request):
         form = await request.form()
         body = form.get("body", "").strip()
         if not body:
+            # and on empty body:
             return templates.TemplateResponse(
-                "edit_post.html",
-                {
-                    "request": request,
+                request=request,
+                name="edit_post.html",
+                context={
                     "post": {"id": db_msg.id, "body": db_msg.body, "user_id": db_msg.user_id},
                     "error": "Post body required",
                 },
