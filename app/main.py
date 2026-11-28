@@ -3,7 +3,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from sqlalchemy import func, select, and_
+from sqlalchemy import func, select, and_, text
 from uuid import UUID
 
 from . import db, models, auth
@@ -182,11 +182,21 @@ def _add_friendship_on_user_shard(user_id: UUID, friend_id: UUID):
     finally:
         user_shard.close()
 
-
 @app.on_event("startup")
 def on_startup():
-    models.Base.metadata.create_all(bind=db.engine)
+    # Create ORM tables on every shard
+    for eng in [db.ENGINES["shard_0"], db.ENGINES["shard_1"]]:
+        models.Base.metadata.create_all(bind=eng)
 
+    # Ensure user_directory table exists on the directory database
+    with db.ENGINES["directory"].begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS user_directory (
+                user_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                email TEXT UNIQUE NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT now()
+            );
+        """))
 
 @app.get("/", response_class=HTMLResponse)
 def read_root(request: Request):
