@@ -24,7 +24,7 @@ def _page_params(page: int, page_size: int):
 def _feed_query(db_sess: Session, author_id: UUID | None = None, friends_of: UUID | None = None):
     """messages JOIN users (+ likes count) (+ friendships when friends_of is set)."""
     like_count = (
-        select(func.count(models.Like.id))
+        select(func.count(models.Like.message_id))
         .where(models.Like.message_id == models.Message.id)
         .correlate(models.Message)
         .scalar_subquery()
@@ -662,7 +662,6 @@ def add_friend(
     try:
         friendship = _add_friendship_on_user_shard(user_id, friend_req.user_id)
         return {
-            "id": friendship.id,
             "user_id": friendship.user_id,
             "friend_id": friendship.friend_id,
         }
@@ -780,12 +779,12 @@ def user_summary(user_id: UUID):
             raise HTTPException(status_code=404, detail="User not found")
         msgs = shard_sess.query(func.count(models.Message.id)).filter(models.Message.user_id == user_id).scalar()
         likes_received = (
-            shard_sess.query(func.count(models.Like.id))
+            shard_sess.query(func.count(models.Like.message_id))
             .join(models.Message, models.Message.id == models.Like.message_id)
             .filter(models.Message.user_id == user_id)
             .scalar()
         )
-        friends = shard_sess.query(func.count(models.Friendship.id)).filter(models.Friendship.user_id == user_id).scalar()
+        friends = shard_sess.query(func.count(models.Friendship.friend_id)).filter(models.Friendship.user_id == user_id).scalar()
         return {
             "id": u.id,
             "email": u.email,
