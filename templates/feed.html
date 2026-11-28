@@ -1,29 +1,47 @@
-<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>Feed</title>
-  </head>
-  <body>
-    <h1>Feed</h1>
-    <p><a href="/friends">Friends</a> | <a href="/logout">Logout</a></p>
-    {% if error %}
-      <p style="color:red">{{ error }}</p>
-    {% endif %}
-    {% if success %}
-      <p style="color:green">{{ success }}</p>
-    {% endif %}
-    <form method="post" action="/posts">
-      <textarea name="body" rows="3" cols="40" placeholder="What's on your mind?" required></textarea><br>
-      <button type="submit">Post</button>
-    </form>
-    <hr>
-    <h2>Recent Posts</h2>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Feed</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <h1>Feed</h1>
+  <nav>
+    <a href="/friends">Friends</a> | <a href="/logout">Logout</a>
+  </nav>
+
+  {% if error %}
+    <p style="color: red;">{{ error }}</p>
+  {% endif %}
+  {% if success %}
+    <p style="color: green;">{{ success }}</p>
+  {% endif %}
+
+  <form method="post" action="/posts">
+    <textarea name="body" rows="3" placeholder="What's on your mind?" required></textarea>
+    <br>
+    <button type="submit">Post</button>
+  </form>
+
+  <hr>
+
+  <form id="search-form">
+    <input id="q" type="search" placeholder="Search posts" maxlength="200">
+    <input id="author" type="search" placeholder="Author email, optional">
+    <input id="min-likes" type="number" min="0" placeholder="Min likes">
+    <button type="submit">Search</button>
+    <button id="clear-search" type="button">Clear</button>
+  </form>
+  <div id="facets"></div>
+
+  <h2>Recent Posts</h2>
+  <div id="post-list">
     {% for post in posts %}
-      <div>
+      <div class="post" style="margin-bottom: 1em;">
         <strong>{{ post.user_email }}</strong>: {{ post.body }}
         <em>({{ post.created_at }})</em>
-        <span>&#x2665; {{ post.like_count }}</span>
+        &hearts; {{ post.like_count }}
         {% if post.user_id == current_user_id %}
           <a href="/posts/{{ post.id }}/edit">Edit</a>
         {% endif %}
@@ -31,25 +49,34 @@
           <button type="submit">Like</button>
         </form>
       </div>
-      <hr>
     {% else %}
       <p>No posts yet.</p>
     {% endfor %}
-      <p>
-        {% if pg.page > 1 %}<a href="/feed?page={{ pg.page - 1 }}">&laquo; Prev</a>{% endif %}
-        Page {{ pg.page }} of {{ pg.pages }} ({{ pg.total }} posts)
-        {% if pg.page < pg.pages %}<a href="/feed?page={{ pg.page + 1 }}">Next &raquo;</a>{% endif %}
-      </p>
-    <h2 id="friends">Your Friends</h2>
+  </div>
+
+  <p id="feed-pager">
+    {% if pg.page > 1 %}
+      <a href="/feed?page={{ pg.page - 1 }}">&laquo; Prev</a>
+    {% endif %}
+    Page {{ pg.page }} of {{ pg.pages }} ({{ pg.total }} posts)
+    {% if pg.page < pg.pages %}
+      <a href="/feed?page={{ pg.page + 1 }}">Next &raquo;</a>
+    {% endif %}
+  </p>
+
+  <h2>Your Friends</h2>
+  <ul>
     {% for friend in friends %}
-      <div>{{ friend.email }}</div>
+      <li>{{ friend.email }}</li>
     {% else %}
-      <p>No friends yet.</p>
+      <li>No friends yet.</li>
     {% endfor %}
-    <hr>
-    <h2>Find Users</h2>
+  </ul>
+
+  <h2>Find Users</h2>
+  <ul>
     {% for user in users %}
-      <div>
+      <li>
         {{ user.email }}
         {% if user.is_friend %}
           <em>(Already friends)</em>
@@ -59,9 +86,145 @@
             <button type="submit">Add Friend</button>
           </form>
         {% endif %}
-      </div>
+      </li>
     {% else %}
-      <p>No other users found.</p>
+      <li>No other users found.</li>
     {% endfor %}
-  </body>
+  </ul>
+
+  <script>
+    const currentUserId = "{{ current_user_id }}";
+    const list = document.getElementById("post-list");
+    const facetsEl = document.getElementById("facets");
+    const pager = document.getElementById("feed-pager");
+    const searchPager = document.createElement("p");
+    searchPager.hidden = true;
+    pager.after(searchPager);
+
+    function pick(row, keys) {
+      for (const key of keys) {
+        if (row[key] !== undefined && row[key] !== null) return String(row[key]);
+      }
+      return "";
+    }
+
+    function showFeed() {
+      searchPager.hidden = true;
+      pager.hidden = false;
+      facetsEl.replaceChildren();
+      window.location = "/feed";
+    }
+
+    async function runSearch(page) {
+      const q = document.getElementById("q").value.trim();
+      if (!q) { showFeed(); return; }
+      const params = new URLSearchParams({ q, page: String(page) });
+      const author = document.getElementById("author").value.trim();
+      const minLikes = document.getElementById("min-likes").value;
+      if (author) params.set("author_email", author);
+      if (minLikes !== "") params.set("min_likes", minLikes);
+
+      const res = await fetch("/api/search?" + params);
+      if (!res.ok) { list.textContent = "Search failed (" + res.status + ")."; return; }
+      const data = await res.json();
+      const rows = data.results || [];
+
+      list.replaceChildren();
+      if (!rows.length) list.textContent = "No matching posts.";
+      for (const row of rows) {
+        const div = document.createElement("div");
+        div.className = "post";
+        div.style.marginBottom = "1em";
+
+        const authorText = pick(row, ["user_email", "author", "email", "author_email"]);
+        const bodyText = pick(row, ["body", "message", "content"]);
+        const createdText = pick(row, ["created_at"]);
+        const likesText = pick(row, ["like_count", "likes"]);
+        const postId = pick(row, ["id", "message_id", "post_id"]);
+        const postAuthorId = pick(row, ["user_id", "author_id"]);
+
+        if (authorText) {
+          const strong = document.createElement("strong");
+          strong.textContent = authorText;
+          div.appendChild(strong);
+          div.append(": ");
+        }
+        div.append(bodyText + " ");
+
+        if (createdText) {
+          const em = document.createElement("em");
+          em.textContent = "(" + createdText + ")";
+          div.appendChild(em);
+          div.append(" ");
+        }
+
+        if (likesText !== "") {
+          div.append("\u2665 " + likesText + " ");
+        }
+
+        if (postId) {
+          if (postAuthorId && postAuthorId === currentUserId) {
+            const editLink = document.createElement("a");
+            editLink.href = "/posts/" + postId + "/edit";
+            editLink.textContent = "Edit";
+            div.appendChild(editLink);
+            div.append(" ");
+          }
+
+          const likeForm = document.createElement("form");
+          likeForm.method = "post";
+          likeForm.action = "/posts/" + postId + "/like";
+          likeForm.style.display = "inline";
+
+          const likeBtn = document.createElement("button");
+          likeBtn.type = "submit";
+          likeBtn.textContent = "Like";
+          likeForm.appendChild(likeBtn);
+          div.appendChild(likeForm);
+        }
+
+        list.appendChild(div);
+      }
+
+      facetsEl.replaceChildren();
+      for (const facet of data.facets || []) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = facet.author + " (" + facet.n + ")";
+        button.addEventListener("click", () => {
+          document.getElementById("author").value = facet.author || "";
+          runSearch(1);
+        });
+        facetsEl.appendChild(button);
+      }
+
+      const pageSize = data.page_size || 20;
+      const total = data.total || 0;
+      pager.hidden = true;
+      searchPager.hidden = false;
+      searchPager.replaceChildren();
+      if (page > 1) {
+        const prev = document.createElement("button");
+        prev.type = "button";
+        prev.textContent = "Prev";
+        prev.addEventListener("click", () => runSearch(page - 1));
+        searchPager.appendChild(prev);
+      }
+      searchPager.append(" Page " + page + " (" + total + " matches) ");
+      if (page * pageSize < total) {
+        const next = document.createElement("button");
+        next.type = "button";
+        next.textContent = "Next";
+        next.addEventListener("click", () => runSearch(page + 1));
+        searchPager.appendChild(next);
+      }
+    }
+
+    document.getElementById("search-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      runSearch(1);
+    });
+    document.getElementById("clear-search").addEventListener("click", showFeed);
+  </script>
+</body>
 </html>

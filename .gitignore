@@ -3,3 +3,5 @@ DATABASE_URL
 __pycache__
 *.pyc
 dev.db
+.venv/*
+venv/*
