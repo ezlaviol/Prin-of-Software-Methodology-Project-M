@@ -70,6 +70,8 @@ def get_directory_session():
     return SESSIONS["directory"]()
 
 def get_all_shard_sessions():
+    if SHARD_1_URL == SHARD_0_URL:
+        return [SESSIONS["shard_0"]()]
     return [SESSIONS["shard_0"](), SESSIONS["shard_1"]()]
 
 # Legacy fallback dependency

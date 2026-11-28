@@ -1,5 +1,6 @@
 import os
 import uuid
+from uuid import UUID
 from passlib.context import CryptContext
 import jwt
 import hashlib
@@ -130,8 +131,8 @@ def authenticate_user_for_html(db: Session, email: str, password: str):
     return authenticate_user(db, email, password)
 
 
-def get_current_user_id(token: str) -> int:
-    """Decode a JWT bearer token and return the user id (int).
+def get_current_user_id(token: str) -> UUID:
+    """Decode a JWT bearer token and return the user id (UUID).
 
     Raises HTTPException 401 for invalid or expired tokens.
     """
@@ -141,7 +142,7 @@ def get_current_user_id(token: str) -> int:
         if sub is None:
             raise HTTPException(status_code=401, detail="Invalid token")
         return uuid.UUID(sub)
-        # return int(sub)
+        # return UUID(sub)
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
     except (jwt.InvalidTokenError, ValueError):
